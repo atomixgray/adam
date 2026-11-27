@@ -18,7 +18,7 @@ const KNOWN_INTERVAL = 60; // "I already know this" — check back in ~2 months
 // phrases are shuffled.
 const DECKS = {
     phrases: { file: 'phrases.json?v=3',   srsKey: SRS_KEY,       name: 'Phrases' },
-    words:   { file: 'top1000.json?v=5',   srsKey: WORDS_SRS_KEY, name: 'Top 1000' },
+    words:   { file: 'top1000.json?v=6',   srsKey: WORDS_SRS_KEY, name: 'Top 1000' },
 };
 
 let deck            = 'phrases';
@@ -33,6 +33,8 @@ let studyMode    = 'italian-to-english';
 let italianTextForSpeech = '';
 let speechText   = '';
 let answerAlternates = []; // extra accepted type-in answers (word without its article)
+let clozeAnswer  = null;
+let answerLemma  = null;   // dictionary form, so "adorare" for "Adoro" counts as right word, wrong form   // Top 1000 "Fill in" mode: the exact form blanked out of the example
 let isFlipped    = false;
 let sessionReviewed = 0;
 let vocabInited  = false;
@@ -83,6 +85,14 @@ const typeInResult    = document.getElementById('typeInResult');
 const exportBtn       = document.getElementById('exportBtn');
 const importBtn       = document.getElementById('importBtn');
 const importFile      = document.getElementById('importFile');
+const typeModeBtn     = document.getElementById('typeModeBtn');
+const placementRow    = document.getElementById('placementRow');
+const placementMsg    = document.getElementById('placementMsg');
+const placementBtn    = document.getElementById('placementBtn');
+const placementModal  = document.getElementById('placementModal');
+const placementGrid   = document.getElementById('placementGrid');
+const placementProg   = document.getElementById('placementProgress');
+const placementNext   = document.getElementById('placementNextBtn');
 
 const TENSE_LABELS = {
     presente:         'Presente',
@@ -278,6 +288,7 @@ function updateStats() {
     statDue.textContent      = due;
     statNew.textContent      = newCount;
     statMastered.textContent = mastered;
+    updatePlacementRow();
 }
 
 // ── Card display ──────────────────────────────────────────────────────────
@@ -291,7 +302,23 @@ function showCard(phraseIndex) {
     const italianSub = isWord ? phrase.example : (phrase.pronunciation || '');
     const englishSub = isWord ? phrase.example_en : '';
 
-    if (showItalianFirst) {
+    // Top 1000 + Type mode = fill in the blank: recall the word inside its sentence,
+    // in the form the sentence actually needs (Adoro, not adorare)
+    const isCloze = isWord && studyMode === 'type-in' && !!phrase.cloze;
+    clozeAnswer = isCloze ? phrase.cloze : null;
+    frontText.classList.toggle('phrase-text--cloze', isCloze);
+
+    if (isCloze) {
+        frontLabel.textContent  = 'Fill in the blank';
+        frontText.textContent   = blankOut(phrase.example, phrase.cloze);
+        frontPronun.textContent = phrase.example_en;
+        frontHint.textContent   = `hint: ${phrase.english}`;
+        backLabel.textContent   = 'Italiano';
+        backText.textContent    = phrase.italian;
+        backPronun.textContent  = phrase.example;
+        speakerFront.classList.add('hidden');
+        speakerBack.classList.remove('hidden');
+    } else if (showItalianFirst) {
         frontLabel.textContent  = 'Italiano';
         frontText.textContent   = phrase.italian;
         frontPronun.textContent = italianSub;
@@ -327,8 +354,9 @@ function showCard(phraseIndex) {
 
     italianTextForSpeech = phrase.italian;
     speechText = isWord ? `${phrase.italian.replace(' / ', ', ')}. ${phrase.example}` : phrase.italian;
-    typeInInput.placeholder = isWord ? 'Type the Italian word…' : 'Type the Italian phrase…';
+    typeInInput.placeholder = isCloze ? 'Type the missing word…' : isWord ? 'Type the Italian word…' : 'Type the Italian phrase…';
     answerAlternates = isWord && phrase.bare !== phrase.italian ? [phrase.bare] : [];
+    answerLemma = isWord ? phrase.bare : null;
     updateFlagButtons();
     knowRow.classList.toggle('hidden', !(isWord && getCard(phraseIndex).nextReview === null));
     const lookupUrl = `https://translate.google.com/?sl=it&tl=en&text=${encodeURIComponent(phrase.italian)}&op=translate`;
@@ -454,6 +482,128 @@ function markKnown() {
 
 knowBtn.addEventListener('click', markKnown);
 
+// ── Placement sweep (Top 1000) ────────────────────────────────────────────
+//
+// Instead of confirming "di", "per", "che" one card at a time, show the next
+// unseen words 20 at a time. Tap the ones you DON'T know; the rest are marked
+// known. Stops on its own once half a batch is unknown — that's your edge.
+
+const PLACEMENT_BATCH      = 20;
+const PLACEMENT_STOP_AT    = PLACEMENT_BATCH / 2;
+const PLACEMENT_SHOW_UNDER = 500;            // offer it while the top 500 still has unseen words
+const PLACEMENT_MIN_DAYS   = 30;             // known words come back for a check, spread out
+const PLACEMENT_MAX_DAYS   = 150;            // so they don't all land on the same day
+
+let placementBatch   = [];
+let placementUnknown = new Set();
+let placementSkip    = new Set();            // marked unknown this sweep — stay as new cards
+let placementMarked  = 0;
+
+function placementCandidates() {
+    const out = [];
+    for (let i = 0; i < phrases.length && out.length < PLACEMENT_BATCH; i++) {
+        if (!getCard(i).nextReview && !placementSkip.has(i)) out.push(i);
+    }
+    return out;
+}
+
+function updatePlacementRow() {
+    if (deck !== 'words') { placementRow.classList.add('hidden'); return; }
+    let unseenTop = 0;
+    for (let i = 0; i < Math.min(PLACEMENT_SHOW_UNDER, phrases.length); i++) {
+        if (!getCard(i).nextReview) unseenTop++;
+    }
+    placementBtn.classList.toggle('hidden', unseenTop < PLACEMENT_BATCH);
+    placementRow.classList.toggle('hidden', unseenTop < PLACEMENT_BATCH && !placementMsg.textContent);
+}
+
+function openPlacement() {
+    placementUnknown = new Set();
+    placementSkip    = new Set();
+    placementMarked  = 0;
+    placementBatch   = placementCandidates();
+    if (!placementBatch.length) return;
+    renderPlacementBatch();
+    placementModal.classList.remove('hidden');
+}
+
+function renderPlacementBatch() {
+    placementGrid.textContent = '';
+    placementBatch.forEach(i => {
+        const w = phrases[i];
+        const chip = document.createElement('button');
+        chip.className = 'placement-chip';
+        const it = document.createElement('span');
+        it.className = 'placement-chip__it';
+        it.textContent = w.italian;
+        const en = document.createElement('span');
+        en.className = 'placement-chip__en';
+        en.textContent = w.english;
+        chip.append(it, en);
+        chip.addEventListener('click', () => {
+            if (placementUnknown.has(i)) placementUnknown.delete(i); else placementUnknown.add(i);
+            chip.classList.toggle('placement-chip--unknown', placementUnknown.has(i));
+        });
+        placementGrid.appendChild(chip);
+    });
+    const first = phrases[placementBatch[0]].rank;
+    const last  = phrases[placementBatch[placementBatch.length - 1]].rank;
+    placementProg.textContent = `Words #${first}–${last}` + (placementMarked ? ` · ${placementMarked} marked known so far` : '');
+    placementGrid.scrollTop = 0;
+}
+
+// Saves the current batch: untapped words become known, tapped ones stay new.
+// Returns how many were tapped as unknown.
+function commitPlacementBatch() {
+    const now = Date.now();
+    let known = 0;
+    placementBatch.forEach(i => {
+        if (placementUnknown.has(i)) { placementSkip.add(i); return; }
+        const interval = PLACEMENT_MIN_DAYS + Math.floor(Math.random() * (PLACEMENT_MAX_DAYS - PLACEMENT_MIN_DAYS + 1));
+        cardData[i] = { interval, ease: 2.8, reps: 3, lapses: 0, nextReview: parlo.localDateStr(addDays(interval)), learningStep: 0, t: now };
+        known++;
+    });
+    if (known) { saveSRS(); parlo.incrementWords(known); }
+    placementMarked += known;
+    const unknown = placementUnknown.size;
+    placementBatch = [];
+    placementUnknown = new Set();
+    return unknown;
+}
+
+function placementOnNext() {
+    const unknown = commitPlacementBatch();
+    if (unknown >= PLACEMENT_STOP_AT) { finishPlacement(true); return; }
+    placementBatch = placementCandidates();
+    if (!placementBatch.length) { finishPlacement(false); return; }
+    renderPlacementBatch();
+}
+
+function finishPlacement(foundEdge) {
+    placementModal.classList.add('hidden');
+    placementBatch = [];
+    placementUnknown = new Set();
+
+    // Rebuild today's session so the new cards start at your actual level
+    buildQueue();
+    if (sessionQueue.length) showCard(sessionQueue[0]);
+    else { showSessionComplete(); sessionSummary.textContent = "You're all caught up for today!"; sessionNext.textContent = ''; }
+
+    const firstNew = phrases.findIndex((_, i) => !getCard(i).nextReview);
+    const startAt  = firstNew >= 0 ? ` New cards start at #${phrases[firstNew].rank} (${phrases[firstNew].italian}).` : '';
+    placementMsg.textContent = placementMarked
+        ? `✓ ${placementMarked} word${placementMarked !== 1 ? 's' : ''} marked known${foundEdge ? ' — found your level' : ''}.${startAt}`
+        : '';
+    updateStats();
+    renderProgress();
+}
+
+placementBtn.addEventListener('click', openPlacement);
+placementNext.addEventListener('click', placementOnNext);
+document.getElementById('placementDoneBtn').addEventListener('click', () => { commitPlacementBatch(); finishPlacement(false); });
+// Tapping outside discards only the batch on screen; earlier batches are already saved
+document.getElementById('placementOverlay').addEventListener('click', () => finishPlacement(false));
+
 document.querySelectorAll('#tab-vocab [data-rating]').forEach(btn => {
     btn.addEventListener('click', () => {
         const i = sessionQueue[sessionPos];
@@ -492,6 +642,7 @@ continueBtn.addEventListener('click', () => {
 
 document.addEventListener('keydown', e => {
     if (!document.getElementById('tab-vocab').classList.contains('active')) return;
+    if (!placementModal.classList.contains('hidden')) return;
     if (document.activeElement === typeInInput) return;
     if ((e.key === ' ' || e.key === 'Enter') && !isFlipped) { e.preventDefault(); revealAnswer(); }
     if (e.key === 'k' && !isFlipped && !knowRow.classList.contains('hidden')) markKnown();
@@ -524,13 +675,37 @@ function normalizeLoose(s) {
     return normalizeAnswer(s).normalize('NFD').replace(/[̀-ͯ]/g, '');
 }
 
+// "____" in place of the first whole-word occurrence of form
+function blankOut(sentence, form) {
+    const esc = form.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re  = new RegExp(`(^|[^\\p{L}])${esc}(?![\\p{L}])`, 'u');
+    return re.test(sentence) ? sentence.replace(re, '$1_____') : sentence.replace(form, '_____');
+}
+
+function commonPrefix(a, b) {
+    let n = 0;
+    while (n < a.length && n < b.length && a[n] === b[n]) n++;
+    return n;
+}
+
+// Typed the dictionary form, or another form of the same word (adoro vs adori)
+function isSameWordOtherForm(typed, answer, lemma) {
+    const t = normalizeLoose(typed);
+    if (!t || !lemma) return false;
+    const lemmas = lemma.split(' / ').map(normalizeLoose);
+    if (lemmas.includes(t)) return true;
+    const a = normalizeLoose(answer);
+    return lemmas.some(l => commonPrefix(t, l) >= Math.min(3, l.length - 1)) && commonPrefix(t, a) >= 3;
+}
+
 function checkTypeIn() {
     const typed   = typeInInput.value;
-    const correct = italianTextForSpeech;
+    const correct = clozeAnswer || italianTextForSpeech;
     // Some words list alternatives ("il / la") — any one counts
-    const answers = correct.split(' / ').concat(answerAlternates);
+    const answers = clozeAnswer ? [clozeAnswer] : correct.split(' / ').concat(answerAlternates);
     const isExact = answers.some(a => normalizeAnswer(typed) === normalizeAnswer(a));
     const isClose = !isExact && answers.some(a => normalizeLoose(typed) === normalizeLoose(a));
+    const isOtherForm = !isExact && !isClose && !!clozeAnswer && isSameWordOtherForm(typed, clozeAnswer, answerLemma);
 
     typeInResult.className = 'typein-result';
     typeInResult.innerHTML = '';
@@ -543,8 +718,10 @@ function checkTypeIn() {
         statusEl.textContent = '✓ Correct!';
         typeInResult.appendChild(statusEl);
     } else {
-        typeInResult.classList.add(isClose ? 'typein-result--close' : 'typein-result--wrong');
-        statusEl.textContent = isClose ? '~ Almost — check the accents' : '✗ Not quite';
+        typeInResult.classList.add(isClose || isOtherForm ? 'typein-result--close' : 'typein-result--wrong');
+        statusEl.textContent = isClose ? '~ Almost — check the accents'
+            : isOtherForm ? '~ Right word, wrong form'
+            : '✗ Not quite';
 
         const yoursEl  = document.createElement('span');
         yoursEl.className = 'typein-yours';
@@ -758,7 +935,7 @@ async function fetchDeck(name) {
         const res = await fetch(DECKS[name].file);
         const data = await res.json();
         deckCache[name] = name === 'words'
-            ? data.map(w => ({ italian: withArticle(w), bare: w.word, english: w.english, example: w.example, example_en: w.example_en, note: w.note, rank: w.rank, isWord: true }))
+            ? data.map(w => ({ italian: withArticle(w), bare: w.word, english: w.english, example: w.example, example_en: w.example_en, cloze: w.cloze || null, note: w.note, rank: w.rank, isWord: true }))
             : data;
     }
     return deckCache[name];
@@ -767,6 +944,8 @@ async function fetchDeck(name) {
 // Loads the active deck and its progress, then starts a session. Returns the queue length.
 async function loadDeck() {
     deckButtons.forEach(b => b.classList.toggle('active', b.dataset.deck === deck));
+    typeModeBtn.textContent = deck === 'words' ? 'Fill in' : 'Type';
+    placementMsg.textContent = '';
     loadSRS();
 
     try {

@@ -6,7 +6,7 @@
     <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' https://parlo-proxy.adamlarkin.workers.dev https://api.elevenlabs.io; img-src 'self' data:; media-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'; frame-ancestors 'none';">
     <title>Parlo — Learn Italian</title>
     <link rel="icon" type="image/svg+xml" href="favicon.svg">
-    <link rel="stylesheet" href="style.css?v=33">
+    <link rel="stylesheet" href="style.css?v=34">
 </head>
 <body>
     <canvas id="particles"></canvas>
@@ -61,6 +61,21 @@
                 <div class="modal-actions">
                     <button id="customScenarioCancelBtn" class="btn-modal">Cancel</button>
                     <button id="customScenarioStartBtn" class="btn-modal btn-modal--primary">Start</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Top 1000 placement sweep -->
+        <div id="placementModal" class="modal hidden">
+            <div id="placementOverlay" class="modal-overlay"></div>
+            <div class="modal-content placement-content">
+                <h3>Quick placement</h3>
+                <p class="modal-desc">Tap every word you <strong>don't</strong> know. The rest get marked as known and come back for a quick check in a month or so.</p>
+                <div id="placementProgress" class="placement-progress"></div>
+                <div id="placementGrid" class="placement-grid"></div>
+                <div class="modal-actions">
+                    <button id="placementDoneBtn" class="btn-modal">Save &amp; finish</button>
+                    <button id="placementNextBtn" class="btn-modal btn-modal--primary">Next 20 →</button>
                 </div>
             </div>
         </div>
@@ -191,10 +206,15 @@
                 </div>
             </div>
 
+            <div id="placementRow" class="placement-row hidden">
+                <span id="placementMsg" class="placement-msg"></span>
+                <button id="placementBtn" class="btn-ghost btn-sm">⚡ Know a lot already? Quick placement</button>
+            </div>
+
             <div class="mode-selector">
                 <button class="mode-btn active" data-mode="italian-to-english">It → En</button>
                 <button class="mode-btn" data-mode="english-to-italian">En → It</button>
-                <button class="mode-btn" data-mode="type-in">Type</button>
+                <button class="mode-btn" data-mode="type-in" id="typeModeBtn">Type</button>
             </div>
 
             <div class="flashcard-container">
@@ -334,7 +354,7 @@
     <script src="particles.js"></script>
     <script src="app.js?v=34"></script>
     <script src="chat.js?v=24"></script>
-    <script src="vocab.js?v=17"></script>
+    <script src="vocab.js?v=18"></script>
     <script src="translate.js?v=11"></script>
 </body>
 </html>
