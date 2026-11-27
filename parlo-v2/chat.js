@@ -481,6 +481,19 @@ async function chatRequestOptions() {
     return options;
 }
 
+// The worker rejects requests with more than 20 messages, so long chats would start
+// failing after ~10 turns. Send Marco's opening line (it sets the scene) plus the
+// most recent turns, starting on a user message so roles still alternate.
+const CHAT_MAX_SENT = 18;
+
+function chatWindowedHistory() {
+    if (chatHistory.length <= CHAT_MAX_SENT) return chatHistory;
+    const opening = chatHistory[0];
+    const tail = chatHistory.slice(-(CHAT_MAX_SENT - 1));
+    while (tail.length && tail[0].role !== 'user') tail.shift();
+    return opening.role === 'assistant' ? [opening, ...tail] : tail;
+}
+
 function chatOnSend() {
     chatCancelAutoSend();
     const text = document.getElementById('chatInput').value.trim();
@@ -499,7 +512,7 @@ async function chatSubmit(text) {
 
     try {
         const options = await chatRequestOptions();
-        const data = await parlo.callClaude('chat', chatHistory, options);
+        const data = await parlo.callClaude('chat', chatWindowedHistory(), options);
 
         thinking.remove();
 
@@ -540,7 +553,7 @@ async function chatOnHint() {
 
     try {
         const options = await chatRequestOptions();
-        const data = await parlo.callClaude('hint', chatHistory, options);
+        const data = await parlo.callClaude('hint', chatWindowedHistory(), options);
         thinking.remove();
 
         const parsed = parlo.parseJSON(data.content?.[0]?.text || '{}');
