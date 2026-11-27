@@ -12,7 +12,12 @@ let chatState = 'idle'; // 'idle' | 'listening' | 'processing' | 'reviewing'
 let chatRecognition = null;
 let chatRecognitionSupported = false;
 let chatRecognitionTimeout = null;
+let chatAutoSendTimer = null;
 let chatInited = false;
+
+const CHAT_MAX_LISTEN_MS = 60000; // safety cap — you stop the mic yourself
+const CHAT_AUTOSEND_MS   = 1500;  // grace period to fix a bad transcript before it sends
+const CHAT_HINT_LABEL    = '💡 Not sure what to say?';
 
 // ── Repeat & Translate state ──────────────────────────────────────────────
 let rtMode = false;
@@ -54,9 +59,15 @@ function initChat() {
     });
     document.getElementById('chatMicBtn').addEventListener('click', chatOnMic);
     document.getElementById('chatSendBtn').addEventListener('click', chatOnSend);
-    document.getElementById('chatInput').addEventListener('keydown', e => {
+    const chatInput = document.getElementById('chatInput');
+    chatInput.addEventListener('keydown', e => {
         if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); chatOnSend(); }
     });
+    // Touching the transcript means "let me fix it" — hold the auto-send
+    ['focus', 'input', 'pointerdown'].forEach(ev =>
+        chatInput.addEventListener(ev, () => {
+            if (chatCancelAutoSend()) chatSetMicStatus('Edit, then send');
+        }));
     document.getElementById('chatHintBtn').addEventListener('click', chatOnHint);
 
     // Custom scenario modal
@@ -271,13 +282,16 @@ function loadMistakes() {
     try { return JSON.parse(localStorage.getItem(MISTAKES_KEY) || '[]'); } catch { return []; }
 }
 
-function saveMistake(italian, correction, scenarioTitle) {
+// italian = what you actually said; corrected = the fixed version (what's worth drilling)
+function saveMistake(italian, correction, scenarioTitle, corrected = null, correctedEnglish = null) {
     if (!italian || !correction) return;
     const saved = loadMistakes();
     saved.unshift({
         id: Date.now(),
         italian,
         correction,
+        corrected,
+        correctedEnglish,
         scenario: scenarioTitle || 'Chat',
         date: new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric' }),
     });
@@ -301,17 +315,29 @@ function renderMistakes() {
         main.className = 'mistake-main';
         const itEl = document.createElement('div');
         itEl.className = 'mistake-italian';
-        itEl.textContent = m.italian;
+        itEl.textContent = m.corrected || m.italian;
+        main.appendChild(itEl);
+        if (m.corrected) {
+            const wrongEl = document.createElement('div');
+            wrongEl.className = 'mistake-wrong';
+            wrongEl.textContent = m.italian;
+            main.appendChild(wrongEl);
+        }
         const corrEl = document.createElement('div');
         corrEl.className = 'mistake-correction';
         corrEl.textContent = '💡 ' + m.correction;
-        main.appendChild(itEl);
         main.appendChild(corrEl);
 
-        const addBtn = document.createElement('button');
-        addBtn.className = 'mistake-add-btn';
-        addBtn.textContent = '+ Cards';
-        addBtn.addEventListener('click', () => addMistakeToCards(m, addBtn));
+        item.appendChild(main);
+
+        // Only offer a card when we have the corrected sentence — never drill the mistake itself
+        if (m.corrected) {
+            const addBtn = document.createElement('button');
+            addBtn.className = 'mistake-add-btn';
+            addBtn.textContent = '+ Cards';
+            addBtn.addEventListener('click', () => addMistakeToCards(m, addBtn));
+            item.appendChild(addBtn);
+        }
 
         const del = document.createElement('button');
         del.className = 'mistake-delete';
@@ -323,8 +349,6 @@ function renderMistakes() {
             renderMistakes();
         });
 
-        item.appendChild(main);
-        item.appendChild(addBtn);
         item.appendChild(del);
         list.appendChild(item);
     });
@@ -334,13 +358,14 @@ function addMistakeToCards(mistake, btn) {
     let cards = [];
     try { cards = JSON.parse(localStorage.getItem('parlo_v2_custom') || '[]'); } catch {}
 
-    if (cards.some(c => c.italian === mistake.italian)) {
+    if (!mistake.corrected) return;
+    if (cards.some(c => c.italian === mistake.corrected)) {
         btn.textContent = 'Already in Cards';
         btn.disabled = true;
         return;
     }
 
-    cards.push({ italian: mistake.italian, english: mistake.correction, pronunciation: '' });
+    cards.push({ italian: mistake.corrected, english: mistake.correctedEnglish || mistake.correction, pronunciation: '' });
     localStorage.setItem('parlo_v2_custom', JSON.stringify(cards));
     btn.textContent = '✓ Added';
     btn.disabled = true;
@@ -378,6 +403,9 @@ function chatStart(scenario) {
 }
 
 function chatEnd() {
+    parlo.stopSpeaking();
+    chatCancelAutoSend();
+    clearChatRecognitionTimeout();
     if (chatState === 'listening') {
         try { chatRecognition.stop(); } catch (e) {}
     }
@@ -454,15 +482,17 @@ async function chatRequestOptions() {
 }
 
 function chatOnSend() {
+    chatCancelAutoSend();
     const text = document.getElementById('chatInput').value.trim();
     if (!text || chatState !== 'idle') return;
+    parlo.stopSpeaking();
     document.getElementById('chatInput').value = '';
     chatSubmit(text);
 }
 
 async function chatSubmit(text) {
     chatSetState('processing');
-    chatAppendUser(text);
+    const userEl = chatAppendUser(text);
     chatHistory.push({ role: 'user', content: text });
 
     const thinking = chatAppendThinking();
@@ -473,22 +503,20 @@ async function chatSubmit(text) {
 
         thinking.remove();
 
-        let italian = '', english = '', correction = null;
-        try {
-            const raw     = data.content?.[0]?.text || '{}';
-            const match   = raw.match(/\{[\s\S]*\}/);
-            const cleaned = match ? match[0] : raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-            const parsed  = JSON.parse(cleaned);
-            italian    = parsed.italian    || '';
-            english    = parsed.english    || '';
-            correction = parsed.correction || null;
-        } catch {
-            italian = data.content?.[0]?.text || 'Scusa, qualcosa è andato storto.';
-        }
+        const raw    = data.content?.[0]?.text || '';
+        const parsed = parlo.parseJSON(raw);
+        const italian          = parsed ? (parsed.italian || '') : (raw || 'Scusa, qualcosa è andato storto.');
+        const english          = parsed?.english           || '';
+        const correction       = parsed?.correction        || null;
+        const corrected        = parsed?.corrected         || null;
+        const correctedEnglish = parsed?.corrected_english || null;
 
         chatHistory.push({ role: 'assistant', content: italian });
-        if (correction) saveMistake(text, correction, chatCurrentScenario?.title);
-        chatAppendAI(italian, english, correction);
+        if (correction) {
+            saveMistake(text, correction, chatCurrentScenario?.title, corrected, correctedEnglish);
+            chatAttachCorrection(userEl, corrected, correction);
+        }
+        chatAppendAI(italian, english, null);
         parlo.speakItalian(italian);
 
     } catch (e) {
@@ -527,7 +555,7 @@ async function chatOnHint() {
     }
 
     btn.disabled = false;
-    btn.textContent = '💡 Not sure what to say?';
+    btn.textContent = CHAT_HINT_LABEL;
 }
 
 function chatAppendCoach(suggestions) {
@@ -572,7 +600,7 @@ function chatAppendCoach(suggestions) {
 
 // ── Repeat & Translate ────────────────────────────────────────────────────
 
-async function rtStartRound(original, userItalian, userEnglish) {
+async function rtStartRound(original, userItalian, userEnglish, userEl = null) {
     chatSetState('processing');
     const thinking = chatAppendThinking();
 
@@ -580,25 +608,22 @@ async function rtStartRound(original, userItalian, userEnglish) {
         const data = await parlo.callRepeat(original, userItalian, userEnglish);
         thinking.remove();
 
-        let feedback = null, feedbackEn = null, phrase = '', correction = null;
-        try {
-            const raw     = data.content?.[0]?.text || '{}';
-            const match   = raw.match(/\{[\s\S]*\}/);
-            const cleaned = match ? match[0] : raw.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
-            const parsed  = JSON.parse(cleaned);
-            feedback   = parsed.feedback    || null;
-            feedbackEn = parsed.feedback_en || null;
-            phrase     = parsed.phrase      || '';
-            correction = parsed.correction  || null;
-        } catch {
-            phrase = 'Scusa, qualcosa è andato storto.';
-        }
+        const parsed = parlo.parseJSON(data.content?.[0]?.text || '');
+        const feedback   = parsed?.feedback    || null;
+        const feedbackEn = parsed?.feedback_en || null;
+        const phrase     = parsed ? (parsed.phrase || '') : 'Scusa, qualcosa è andato storto.';
+        const correction = parsed?.correction  || null;
+        const originalEn = parsed?.original_english || null;
 
-        if (correction && userItalian) saveMistake(userItalian, correction, 'Repeat & Translate');
+        // In this drill the "corrected" version is simply the phrase they were asked to repeat
+        if (correction && userItalian) {
+            saveMistake(userItalian, correction, 'Repeat & Translate', original || null, originalEn);
+            if (userEl) chatAttachCorrection(userEl, original || null, correction);
+        }
 
         // Show Marco's feedback, wait for it to finish before showing the phrase
         if (feedback) {
-            chatAppendAI(feedback, feedbackEn, correction, true);
+            chatAppendAI(feedback, feedbackEn, null, true);
             await parlo.speakItalian(feedback);
             // Small gap so back-to-back ElevenLabs calls don't trip its burst/rate limit
             await new Promise(resolve => setTimeout(resolve, 600));
@@ -630,10 +655,10 @@ function rtOnSend() {
     if (!italian && !english) return;
 
     const prevPhrase = rtCurrentPhrase;
-    rtAppendUserAnswer(italian || '(skipped)', english || '(skipped)');
+    const userEl = rtAppendUserAnswer(italian || '(skipped)', english || '(skipped)');
     document.getElementById('rtItalianInput').value = '';
     document.getElementById('rtEnglishInput').value = '';
-    rtStartRound(prevPhrase, italian || null, english || null);
+    rtStartRound(prevPhrase, italian || null, english || null, userEl);
 }
 
 function rtOnMic() {
@@ -645,7 +670,9 @@ function rtOnMic() {
     } else if (chatState === 'idle') {
         document.getElementById('rtItalianInput').value = '';
         try {
+            parlo.stopSpeaking();
             chatRecognition.lang = 'it-IT';
+            chatRecognition.continuous = false;
             chatRecognition.start();
             rtMicListening = true;
             updateRTMicBtn(true);
@@ -662,7 +689,9 @@ function rtOnEnMic() {
     } else if (chatState === 'idle') {
         document.getElementById('rtEnglishInput').value = '';
         try {
+            parlo.stopSpeaking();
             chatRecognition.lang = 'en-US';
+            chatRecognition.continuous = false;
             chatRecognition.start();
             rtEnMicListening = true;
             updateRTEnMicBtn(true);
@@ -735,6 +764,7 @@ function rtAppendUserAnswer(italian, english) {
 
     document.getElementById('chatWindow').appendChild(el);
     chatScrollBottom();
+    return el;
 }
 
 // ── DOM helpers ───────────────────────────────────────────────────────────
@@ -805,6 +835,38 @@ function chatAppendAI(italian, english, correction, autoShowEnglish = false) {
     return el;
 }
 
+const CHAT_REPLAY_SVG = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>';
+
+// Shows "Better: <fixed sentence>" + Marco's note right under the message you sent
+function chatAttachCorrection(userEl, corrected, note) {
+    if (!userEl) return;
+    const box = document.createElement('div');
+    box.className = 'chat-fix';
+
+    if (corrected) {
+        const better = document.createElement('div');
+        better.className = 'chat-fix__better';
+        const textEl = document.createElement('span');
+        textEl.className = 'chat-fix__better-text';
+        textEl.append(textSpan('chat-fix__label', 'Better'), document.createTextNode(corrected));
+        const replayBtn = document.createElement('button');
+        replayBtn.className = 'chat-replay-btn';
+        replayBtn.title = 'Hear it';
+        replayBtn.innerHTML = CHAT_REPLAY_SVG;
+        replayBtn.addEventListener('click', () => { parlo.stopSpeaking(); parlo.speakItalian(corrected); });
+        better.append(textEl, replayBtn);
+        box.appendChild(better);
+    }
+    if (note) {
+        const noteEl = document.createElement('div');
+        noteEl.className = 'chat-fix__note';
+        noteEl.textContent = '💡 ' + note;
+        box.appendChild(noteEl);
+    }
+    userEl.appendChild(box);
+    chatScrollBottom();
+}
+
 function chatAppendUser(text) {
     const el     = document.createElement('div');
     el.className = 'chat-msg chat-msg--user';
@@ -843,6 +905,24 @@ function chatScrollBottom() {
 }
 
 // ── Speech recognition ────────────────────────────────────────────────────
+//
+// Chat mic flow: tap → talk as long as you like (pauses are fine) → tap stop →
+// the transcript sends itself after a short grace period. Touch the textbox
+// during that window to fix the transcript instead.
+
+// Builds the transcript from recognition results. Some Android Chrome builds
+// repeat earlier text cumulatively in continuous mode, so collapse those repeats.
+function chatTranscript(results) {
+    const parts = [];
+    for (const r of results) {
+        const t = r[0].transcript.trim();
+        if (!t) continue;
+        const prev = parts[parts.length - 1];
+        if (prev && t.startsWith(prev)) parts[parts.length - 1] = t;
+        else parts.push(t);
+    }
+    return parts.join(' ');
+}
 
 function setupChatSpeech() {
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -855,8 +935,7 @@ function setupChatSpeech() {
     chatRecognition.interimResults = true;
 
     chatRecognition.onresult = e => {
-        let t = '';
-        for (const r of e.results) t += r[0].transcript;
+        const t = chatTranscript(e.results);
         if (rtEnMicListening) {
             document.getElementById('rtEnglishInput').value = t;
         } else if (rtMicListening) {
@@ -880,14 +959,9 @@ function setupChatSpeech() {
         }
         if (chatState !== 'listening') return;
         const text = document.getElementById('chatInput').value.trim();
-        if (text) {
-            chatSetState('idle');
-            chatSetMicStatus('Tap to speak');
-            document.getElementById('chatInput').focus();
-        } else {
-            chatSetState('idle');
-            chatSetMicStatus('Nothing heard — tap to try again');
-        }
+        chatSetState('idle');
+        if (text) chatScheduleAutoSend();
+        else chatSetMicStatus('Nothing heard — tap to try again');
     };
 
     chatRecognition.onerror = e => {
@@ -903,8 +977,11 @@ function setupChatSpeech() {
             return;
         }
         if (chatState !== 'listening') return;
-        chatSetState('idle');
-        if (e.error !== 'aborted') chatSetMicStatus(`Mic error: ${e.error} — tap to try again`);
+        // 'no-speech' / 'aborted' still fire onend, which handles any partial transcript
+        if (e.error !== 'aborted' && e.error !== 'no-speech') {
+            chatSetState('idle');
+            chatSetMicStatus(`Mic error: ${e.error} — tap to try again`);
+        }
     };
 }
 
@@ -912,21 +989,43 @@ function chatOnMic() {
     if (!chatRecognitionSupported) return;
     if (chatState === 'listening') {
         clearChatRecognitionTimeout();
+        chatSetMicStatus('Got it…');
         try { chatRecognition.stop(); } catch (e) {}
     } else if (chatState === 'idle') {
+        chatCancelAutoSend();
+        parlo.stopSpeaking(); // don't let the mic hear Marco
         document.getElementById('chatInput').value = '';
         try {
+            chatRecognition.lang = 'it-IT';
+            chatRecognition.continuous = true;
             chatRecognition.start();
             chatSetState('listening');
             chatRecognitionTimeout = setTimeout(() => {
                 if (chatState !== 'listening') return;
                 try { chatRecognition.stop(); } catch (e) {}
-            }, 10000);
+            }, CHAT_MAX_LISTEN_MS);
         } catch (e) {
             chatSetState('idle');
             chatSetMicStatus('Could not start mic — try again');
         }
     }
+}
+
+function chatScheduleAutoSend() {
+    chatCancelAutoSend();
+    chatSetMicStatus('Sending… tap the text to edit');
+    chatAutoSendTimer = setTimeout(() => {
+        chatAutoSendTimer = null;
+        chatOnSend();
+    }, CHAT_AUTOSEND_MS);
+}
+
+// Returns true if a pending auto-send was actually cancelled
+function chatCancelAutoSend() {
+    if (!chatAutoSendTimer) return false;
+    clearTimeout(chatAutoSendTimer);
+    chatAutoSendTimer = null;
+    return true;
 }
 
 function clearChatRecognitionTimeout() {
@@ -935,8 +1034,8 @@ function clearChatRecognitionTimeout() {
 
 // ── UI state ──────────────────────────────────────────────────────────────
 
-const CHAT_MIC_SVG  = `<svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>`;
-const CHAT_STOP_SVG = `<svg width="24" height="24" viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>`;
+const CHAT_MIC_SVG  = `<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/><line x1="8" y1="23" x2="16" y2="23"/></svg>`;
+const CHAT_STOP_SVG = `<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" stroke="none"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>`;
 
 function chatSetState(newState) {
     chatState = newState;
@@ -987,7 +1086,7 @@ function chatSetState(newState) {
         send.disabled  = true;
         input.disabled = false;
         hint.disabled  = true;
-        chatSetMicStatus('Listening…');
+        chatSetMicStatus('Listening… tap ■ when you\'re done');
     } else {
         mic.innerHTML = CHAT_MIC_SVG;
         mic.classList.remove('mic-btn-hero--active');
@@ -1001,5 +1100,7 @@ function chatSetState(newState) {
 }
 
 function chatSetMicStatus(text) {
-    document.getElementById('chatMicStatus').textContent = text;
+    const el = document.getElementById('chatMicStatus');
+    el.textContent = text;
+    el.classList.toggle('mic-status-hero--live', chatState === 'listening');
 }
