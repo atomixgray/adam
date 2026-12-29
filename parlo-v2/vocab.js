@@ -12,6 +12,8 @@ const ACTIVITY_KEY  = 'parlo_v2_activity'; // { 'YYYY-MM-DD': cards studied }
 const FLAGS_KEY     = 'parlo_v2_flags';    // cards flagged as wrong/awkward, for Claude to review
 const HEATMAP_WEEKS = 26;
 const NEW_PER_DAY   = 5;
+const MAX_REVIEWS_PER_DAY = 50; // after a break, the backlog trickles back instead of landing at once
+const DAILY_KEY     = 'parlo_v2_daily'; // { date, phrases: {new, reviews}, words: {new, reviews} } — this device only
 const KNOWN_INTERVAL = 60; // "I already know this" — check back in ~2 months
 
 // Each deck has its own SRS store. Words are introduced in frequency order;
@@ -239,17 +241,51 @@ function formatInterval(days) {
     return `${Math.round(days / 365)}yr`;
 }
 
+// ── Daily limits ──────────────────────────────────────────────────────────
+// How many new cards were introduced / reviews done today, per deck, so the
+// limits hold across reloads and deck switches instead of resetting each time.
+
+function loadDailyCounts() {
+    let c = null;
+    try { c = JSON.parse(localStorage.getItem(DAILY_KEY)); } catch {}
+    if (!c || c.date !== vocabToday()) c = { date: vocabToday() };
+    if (!c[deck]) c[deck] = { new: 0, reviews: 0 };
+    return c;
+}
+
+function bumpDailyCount(field) {
+    const c = loadDailyCounts();
+    c[deck][field]++;
+    try { localStorage.setItem(DAILY_KEY, JSON.stringify(c)); } catch {}
+}
+
+function resetDailyCounts() {
+    const c = loadDailyCounts();
+    c[deck] = { new: 0, reviews: 0 };
+    try { localStorage.setItem(DAILY_KEY, JSON.stringify(c)); } catch {}
+}
+
 // ── Session queue ─────────────────────────────────────────────────────────
 
-function buildQueue(includeExtra = false) {
+let deferredReviews = 0; // due reviews held back by today's cap
+
+// extra.newCards / extra.reviews: "Study More" asks for another batch beyond today's limits
+function buildQueue(extra = {}) {
     const t = vocabToday();
-    const due = [], newCards = [];
+    const due = [], learning = [], newCards = [];
 
     phrases.forEach((_, i) => {
         const d = getCard(i);
-        if (d.nextReview && d.nextReview <= t)  due.push(i);
-        else if (!d.nextReview)                 newCards.push(i);
+        if (d.nextReview && d.nextReview <= t) due.push(i);
+        else if (!d.nextReview) (cardData[i] ? learning : newCards).push(i); // learning = started but not graduated
     });
+
+    // Most overdue first, so if the cap holds some back it's the freshest ones that wait
+    due.sort((a, b) => getCard(a).nextReview.localeCompare(getCard(b).nextReview));
+    const today = loadDailyCounts()[deck];
+    const reviewSlots = Math.max(0, MAX_REVIEWS_PER_DAY - today.reviews) + (extra.reviews || 0);
+    const dueNow = due.slice(0, reviewSlots);
+    deferredReviews = due.length - dueNow.length;
 
     // Shuffle new phrases so introduction order isn't always phrases.json order.
     // Words stay in frequency order — most common first is the whole point.
@@ -259,8 +295,9 @@ function buildQueue(includeExtra = false) {
             [newCards[i], newCards[j]] = [newCards[j], newCards[i]];
         }
     }
-    const newSlots = includeExtra ? newCards.length : NEW_PER_DAY;
-    sessionQueue = [...due, ...newCards.slice(0, newSlots)];
+    // Half-learned cards from an earlier session finish first and don't use up a new slot
+    const newSlots = Math.max(0, NEW_PER_DAY - today.new) + (extra.newCards || 0);
+    sessionQueue = [...learning, ...dueNow, ...newCards.slice(0, newSlots)];
     newPool = newCards.slice(newSlots);
 
     for (let i = sessionQueue.length - 1; i > 0; i--) {
@@ -408,9 +445,11 @@ function showSessionComplete(celebrate = false) {
     tomorrow.setDate(tomorrow.getDate() + 1);
     const tomorrowStr = parlo.localDateStr(tomorrow);
     const dueTomorrow = phrases.filter((_, i) => getCard(i).nextReview === tomorrowStr).length;
-    sessionNext.textContent = dueTomorrow > 0
-        ? `${dueTomorrow} card${dueTomorrow !== 1 ? 's' : ''} due tomorrow.`
-        : 'Nothing due tomorrow — check back in a few days!';
+    sessionNext.textContent = deferredReviews > 0
+        ? `That's today's ${MAX_REVIEWS_PER_DAY} reviews done. ${deferredReviews} more are waiting — they'll come back over the next few days, or tap Study More.`
+        : dueTomorrow > 0
+            ? `${dueTomorrow} card${dueTomorrow !== 1 ? 's' : ''} due tomorrow.`
+            : 'Nothing due tomorrow — check back in a few days!';
 
     if (celebrate) {
         sessionComplete.classList.add('session-complete--celebrate');
@@ -587,7 +626,10 @@ function finishPlacement(foundEdge) {
     // Rebuild today's session so the new cards start at your actual level
     buildQueue();
     if (sessionQueue.length) showCard(sessionQueue[0]);
-    else { showSessionComplete(); sessionSummary.textContent = "You're all caught up for today!"; sessionNext.textContent = ''; }
+    else {
+        showSessionComplete();
+        if (!deferredReviews) { sessionSummary.textContent = "You're all caught up for today!"; sessionNext.textContent = ''; }
+    }
 
     const firstNew = phrases.findIndex((_, i) => !getCard(i).nextReview);
     const startAt  = firstNew >= 0 ? ` New cards start at #${phrases[firstNew].rank} (${phrases[firstNew].italian}).` : '';
@@ -607,8 +649,13 @@ document.getElementById('placementOverlay').addEventListener('click', () => fini
 document.querySelectorAll('#tab-vocab [data-rating]').forEach(btn => {
     btn.addEventListener('click', () => {
         const i = sessionQueue[sessionPos];
+        const before   = getCard(i);
+        const wasNew   = !cardData[i];                                   // first time ever seen
+        const wasDue   = !!before.nextReview && before.nextReview <= vocabToday(); // a real review, not an in-session repeat
         scheduleCard(i, parseInt(btn.dataset.rating));
         if (cardData[i]) { cardData[i].t = Date.now(); saveSRS(); } // lets sync pick the newest version
+        if (wasNew) bumpDailyCount('new');
+        if (wasDue) bumpDailyCount('reviews');
         sessionReviewed++;
         logActivity();
         nextCard();
@@ -629,6 +676,7 @@ resetBtn.addEventListener('click', () => {
     if (!confirm(`Reset all progress for the ${DECKS[deck].name} deck? This cannot be undone.`)) return;
     cardData = {};
     saveSRS();
+    resetDailyCounts();
     sessionReviewed = 0;
     buildQueue();
     updateStats();
@@ -636,7 +684,8 @@ resetBtn.addEventListener('click', () => {
 });
 
 continueBtn.addEventListener('click', () => {
-    const extra = buildQueue(true);
+    // One more batch — not every remaining card in the deck
+    const extra = buildQueue({ newCards: NEW_PER_DAY, reviews: MAX_REVIEWS_PER_DAY });
     if (extra > 0) { sessionReviewed = 0; showCard(sessionQueue[0]); }
 });
 
@@ -969,8 +1018,10 @@ async function loadDeck() {
 
     if (count === 0) {
         showSessionComplete();
-        sessionSummary.textContent = "You're all caught up for today!";
-        sessionNext.textContent = '';
+        if (!deferredReviews) {
+            sessionSummary.textContent = "You're all caught up for today!";
+            sessionNext.textContent = '';
+        }
     } else {
         showCard(sessionQueue[0]);
     }
